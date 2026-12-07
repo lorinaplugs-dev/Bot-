@@ -13,6 +13,16 @@ require('http').createServer((_req, res) => {
   console.log('Health check server listening on port ' + (process.env.PORT || 3000));
 });
 
+// Keep-alive self-ping (Render free tier sleeps after ~15 min without inbound traffic)
+const KEEPALIVE_URL = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
+if (KEEPALIVE_URL) {
+  const keepAliveMs = parseInt(process.env.KEEPALIVE_INTERVAL_MS || '600000', 10);
+  setInterval(() => {
+    require('https').get(KEEPALIVE_URL, (r) => r.resume()).on('error', (e) => console.error('Keep-alive ping failed:', e.message));
+  }, keepAliveMs).unref();
+  console.log('Keep-alive ping enabled: ' + KEEPALIVE_URL + ' every ' + Math.round(keepAliveMs / 1000) + 's');
+}
+
 const { Telegraf, Markup } = require('telegraf');
 const {
   Connection, Keypair, PublicKey,

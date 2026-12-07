@@ -1,5 +1,5 @@
 // ============================================
-// MAESTRO TRADING BOT — COMPLETE UPDATED VERSION
+// AGAMEMNON TRADING BOT — COMPLETE UPDATED VERSION
 // Jupiter V6 + Multi-Wallet + 2.5% SOL Commission (normal address)
 // Sniper TP/SL + Trade History + PNL + Referrals + Admin Broadcast
 // Copy-trading + pump.fun launch alerts/auto-snipe + rug/honeypot checks + price alerts
@@ -675,7 +675,7 @@ async function sendTokenAnalysis(ctx, address) {
       feeNote = '\n💎 Trade with low fees';
     }
     
-    const message    = `*🎯 MAESTRO TOKEN SCANNER*
+    const message    = `*🎯 AGAMEMNON TOKEN SCANNER*
 
 🪙 *${pair.baseToken?.name||'Unknown'}* (${pair.baseToken?.symbol||'???'})
 \`${address}\`
@@ -1258,7 +1258,7 @@ async function showMainMenu(ctx, edit = false) {
       feeNote = '\n💎 *Trade with low fees* — Use referral link';
     }
     
-    const message = `👋 *Maestro Trading Bot*\n\n*Your AI Trading Assistant on Solana* ⚡\n━━━━━━━━━━━━━━━━━━━━━━━\n🚨 Real-time pump detection\n💳 Instant wallet alerts\n🎯 Auto TP/SL management\n🤖 Smart trade execution${feeNote}\n━━━━━━━━━━━━━━━━━━━━━━━\n📊 Today PNL: ${pnlEmoji} ${pnlSign}$${Math.abs(todayPnl).toFixed(2)}\n\n${walletInfo}\n\nPaste a Solana contract address to analyze`;
+    const message = `👋 *Agamemnon*\n\n*Your AI Trading Assistant on Solana* ⚡\n━━━━━━━━━━━━━━━━━━━━━━━\n🚨 Real-time pump detection\n💳 Instant wallet alerts\n🎯 Auto TP/SL management\n🤖 Smart trade execution${feeNote}\n━━━━━━━━━━━━━━━━━━━━━━━\n📊 Today PNL: ${pnlEmoji} ${pnlSign}$${Math.abs(todayPnl).toFixed(2)}\n\n${walletInfo}\n\nPaste a Solana contract address to analyze`;
     const keyboard = Markup.inlineKeyboard([
       [Markup.button.callback('💼 Wallet', 'menu_wallet')],
       [Markup.button.callback('📊 Positions', 'menu_positions'), Markup.button.callback('🚀 Buy', 'menu_buy')],
@@ -1275,7 +1275,7 @@ async function showMainMenu(ctx, edit = false) {
     } catch { await ctx.reply(message, { parse_mode:'Markdown', ...keyboard }); }
   } catch (error) {
     console.error('Main menu error:', error);
-    await ctx.reply('🚀 Maestro Bot\n\n⚠️ Error loading menu', { ...Markup.inlineKeyboard([[Markup.button.callback('🔄 Refresh', 'refresh_main')]]) });
+    await ctx.reply('🚀 Agamemnon\n\n⚠️ Error loading menu', { ...Markup.inlineKeyboard([[Markup.button.callback('🔄 Refresh', 'refresh_main')]]) });
   }
 }
 
@@ -1421,7 +1421,7 @@ async function showHelpMenu(ctx, edit = false) {
   } else if (COMMISSION_PERCENTAGE > 0) {
     feeText = '\n💎 Trade with low fees';
   }
-  const msg = `❓ *Help & Commands*\n\n/start — Main menu\n/wallet — Manage wallets\n/positions — Token positions\n/buy [amount] [address] — Quick buy\n/sell [%] [address] — Quick sell\n/sniper — TP/SL management\n/copy — Copy-trade wallets\n/launches — pump.fun launch alerts & auto-snipe\n/alerts — Price alerts / watchlist\n/safety — Rug & honeypot checks\n/settings — Bot settings\n/referral — Referral program\n/help — This menu\n\n━━━━━━━━━━━━━━━━━━\n🔧 *Features*\n💼 Up to ${MAX_WALLETS} wallets\n📊 Token security analysis\n🎯 Limit orders & DCA\n🔔 Price alerts (above/below/%)\n👥 Copy-trading\n🆕 pump.fun launch alerts & auto-snipe\n🛡️ Rug & honeypot checks\n🎯 Sniper TP/SL (auto sell)\n🎁 Referral system${feeText}\n\n━━━━━━━━━━━━━━━━━━\nPaste any Solana contract address to analyze & trade\n\nSupport: @prophetpumpsupport`;
+  const msg = `❓ *Agamemnon Help & Commands*\n\n/start — Main menu\n/wallet — Manage wallets\n/positions — Token positions\n/buy [amount] [address] — Quick buy\n/sell [%] [address] — Quick sell\n/sniper — TP/SL management\n/copy — Copy-trade wallets\n/launches — pump.fun launch alerts & auto-snipe\n/alerts — Price alerts / watchlist\n/safety — Rug & honeypot checks\n/settings — Bot settings\n/referral — Referral program\n/help — This menu\n\n━━━━━━━━━━━━━━━━━━\n🔧 *Features*\n💼 Up to ${MAX_WALLETS} wallets\n📊 Token security analysis\n🎯 Limit orders & DCA\n🔔 Price alerts (above/below/%)\n👥 Copy-trading\n🆕 pump.fun launch alerts & auto-snipe\n🛡️ Rug & honeypot checks\n🎯 Sniper TP/SL (auto sell)\n🎁 Referral system${feeText}\n\n━━━━━━━━━━━━━━━━━━\nPaste any Solana contract address to analyze & trade\n\nSupport: @prophetpumpsupport`;
   const kb = Markup.inlineKeyboard([
     [Markup.button.callback('💼 Wallet Guide', 'help_wallet'), Markup.button.callback('📊 Trading Guide', 'help_trading')],
     [Markup.button.callback('🔒 Security',     'help_security'), Markup.button.callback('❓ FAQ',         'help_faq')],
@@ -1897,7 +1897,7 @@ bot.action('referral_share', async (ctx) => {
   try { botUsername = (await bot.telegram.getMe()).username; } catch { /* ignore */ }
   const link = `https://t.me/${botUsername}?start=ref_${code}`;
   await ctx.answerCbQuery();
-  await ctx.reply(`🚀 Join me on Maestro Trading Bot — the ultimate Solana trading bot!\n${link}`, { parse_mode:'Markdown' });
+  await ctx.reply(`🚀 Join me on Agamemnon — the ultimate Solana trading bot!\n${link}`, { parse_mode:'Markdown' });
 });
 bot.action('referral_refresh', async (ctx) => { await ctx.answerCbQuery('Refreshed!'); await showReferralsMenu(ctx, true); });
 
@@ -3249,7 +3249,7 @@ bot.catch((err, ctx) => {
 });
 
 async function startBot() {
-  console.log('Starting Maestro Trading Bot...');
+  console.log('Starting Agamemnon...');
   console.log(`Commission: ${COMMISSION_PERCENTAGE}% → ${COMMISSION_WALLET || 'NOT SET'}`);
   console.log(`RPC: ${SOLANA_RPC}`);
   console.log(`Jupiter API: ${JUPITER_API}`);

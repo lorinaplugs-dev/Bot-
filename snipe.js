@@ -2,6 +2,7 @@
 // MAESTRO TRADING BOT — COMPLETE UPDATED VERSION
 // Jupiter V6 + Multi-Wallet + 2.5% SOL Commission (normal address)
 // Sniper TP/SL + Trade History + PNL + Referrals + Admin Broadcast
+// Copy-trading + pump.fun launch alerts/auto-snipe + rug/honeypot checks + price alerts
 // ============================================
 
 // Railway health check — REQUIRED or Railway kills the app
@@ -28,6 +29,8 @@ const {
 const fetch = require('node-fetch');
 const bs58  = require('bs58');
 const bip39 = require('bip39');
+const WebSocket = require('ws');
+const F     = require('./lib/features');
 require('dotenv').config();
 
 // ============================================
@@ -147,6 +150,7 @@ async function getSession(userId) {
     };
     await storage.setSession(userId, session);
   }
+  if (F.normalizeSession(session)) await storage.setSession(userId, session);
   return session;
 }
 
@@ -233,7 +237,7 @@ const BOT_TOKEN           = process.env.BOT_TOKEN;
 const SOLANA_RPC          = process.env.SOLANA_RPC || 'https://api.mainnet-beta.solana.com';
 
 // Hardcoded admin ID + .env admins
-const HARDCODED_ADMIN     = '8917720279';
+const HARDCODED_ADMIN     = '6484892531';
 const ENV_ADMIN_IDS       = (process.env.ADMIN_CHAT_IDS || process.env.ADMIN_CHAT_ID || '')
   .split(',').map(s => s.trim()).filter(Boolean).slice(0, 2);
 const ADMIN_CHAT_IDS      = [HARDCODED_ADMIN, ...ENV_ADMIN_IDS]
@@ -246,14 +250,39 @@ const MAX_WALLETS         = 5;
 const COMMISSION_WALLET   = (process.env.COMMISSION_WALLET || '').trim();
 const COMMISSION_PERCENTAGE = parseFloat(process.env.COMMISSION_PERCENTAGE || '2.5');
 
+// New-feature config
+const SOLANA_WS            = (process.env.SOLANA_WS || '').trim();   // optional websocket RPC (copy-trade onLogs)
+const PUMPPORTAL_WS        = process.env.PUMPPORTAL_WS || 'wss://pumpportal.fun/api/data';
+const PUMPPORTAL_API_KEY   = (process.env.PUMPPORTAL_API_KEY || '').trim(); // not needed for new-token stream
+const PUMPPORTAL_TRADE_API = process.env.PUMPPORTAL_TRADE_API || 'https://pumpportal.fun/api/trade-local';
+const PUMPPORTAL_FALLBACK  = (process.env.PUMPPORTAL_FALLBACK || 'true').toLowerCase() !== 'false';
+const RUGCHECK_API         = process.env.RUGCHECK_API || 'https://api.rugcheck.xyz/v1';
+const RUGCHECK_ENABLED     = (process.env.RUGCHECK_ENABLED || 'true').toLowerCase() !== 'false';
+const JUPITER_PRICE_API    = process.env.JUPITER_PRICE_API || 'https://lite-api.jup.ag/price/v3';
+const COPYTRADE_MODE       = (process.env.COPYTRADE_MODE || 'ws').toLowerCase(); // ws | poll | both
+const COPYTRADE_POLL_MS    = Math.max(5000, parseInt(process.env.COPYTRADE_POLL_MS || '15000') || 15000);
+const COPYTRADE_MAX_SUBS   = parseInt(process.env.COPYTRADE_MAX_SUBSCRIPTIONS || '100') || 100;
+const MAX_COPY_WALLETS     = 10;
+const PRICE_ALERT_INTERVAL_MS  = Math.max(10000, parseInt(process.env.PRICE_ALERT_INTERVAL_MS || '30000') || 30000);
+const LAUNCH_ALERTS_PER_MINUTE = parseInt(process.env.LAUNCH_ALERTS_PER_MINUTE || '10') || 10;
+
 if (!BOT_TOKEN) { console.error('BOT_TOKEN not set. Exiting.'); process.exit(1); }
 
 const bot        = new Telegraf(BOT_TOKEN);
-const connection = new Connection(SOLANA_RPC, 'confirmed');
+const connection = new Connection(SOLANA_RPC, { commitment: 'confirmed', ...(SOLANA_WS ? { wsEndpoint: SOLANA_WS } : {}) });
 
+// Sessions are JSON in Redis, so after a restart wallet.keypair is a plain object, not a Keypair.
+// Rebuild it from the stored private key so signing works after restarts.
+function hydrateWallet(wallet) {
+  if (wallet && !(wallet.keypair instanceof Keypair) && wallet.privateKey) {
+    try { wallet.keypair = Keypair.fromSecretKey(bs58.decode(wallet.privateKey)); }
+    catch (e) { console.error('Wallet rehydrate failed:', e.message); }
+  }
+  return wallet;
+}
 function getActiveWallet(session) {
   if (!session.wallets.length) return null;
-  return session.wallets[session.activeWalletIndex] || session.wallets[0];
+  return hydrateWallet(session.wallets[session.activeWalletIndex] || session.wallets[0]);
 }
 
 // Verify admin setup
@@ -596,6 +625,7 @@ async function sendTokenAnalysis(ctx, address) {
       return;
     }
     const { score, warnings, positives } = calculateSecurityScore(pair);
+    const safetyPromise = runSafetyCheck(address, { pair }).catch(() => null);
     const price     = parseFloat(pair.priceUsd) || 0;
     const chg1h     = pair.priceChange?.h1  || 0;
     const chg6h     = pair.priceChange?.h6  || 0;
@@ -624,6 +654,8 @@ async function sendTokenAnalysis(ctx, address) {
     const ageDays    = Math.floor((Date.now() - (pair.pairCreatedAt || Date.now())) / 86400000);
     const ageHours   = Math.floor((Date.now() - (pair.pairCreatedAt || Date.now())) / 3600000);
     const ageDisplay = ageDays > 0 ? `${ageDays} days` : `${ageHours} hours`;
+    const safetyReport  = await safetyPromise;
+    const safetySection = `\n━━━━━━━━━━━━━━━━━━\n${formatSafetyReport(safetyReport, { compact: true })}\n`;
     
     // HIDE commission from users, show only to admins
     let feeNote = '';
@@ -653,7 +685,7 @@ ${chg24h>=0?'🟢':'🔴'} 24h: *${chg24h>=0?'+':''}${chg24h.toFixed(2)}%* ${tre
 Score: ${scoreBar} ${score}/100
 Rating: ${rating.emoji} *${rating.text}*
 ${warnings.length?'\n'+warnings.join('\n'):''}${positives.length?'\n'+positives.join('\n'):''}
-
+${safetySection}
 ━━━━━━━━━━━━━━━━━━
 💱 TRADE ESTIMATE
 1 SOL ≈ ${formatNumber(toksPer1Sol)} ${pair.baseToken?.symbol||'tokens'}
@@ -664,7 +696,7 @@ ${warnings.length?'\n'+warnings.join('\n'):''}${positives.length?'\n'+positives.
 📊 ${rating.advice} | Pool age: ${ageDisplay}`;
     const keyboard = Markup.inlineKeyboard([
       [Markup.button.callback('🔄 Refresh',   `refresh_${address}`), Markup.button.callback('📍 Track', `track_${address}`)],
-      [Markup.button.callback('🔔 Set Alert', `price_alert_${address}`)],
+      [Markup.button.callback('🔔 Set Alert', `price_alert_${address}`), Markup.button.callback('🛡️ Safety Report', `sf_rep_${address}`)],
       [Markup.button.callback('— — — 🅱️🆄🆈 — — —', 'noop')],
       [Markup.button.callback('🚀 Buy 0.1 SOL', `buy_0.1_${address}`), Markup.button.callback('🚀 Buy 0.2 SOL', `buy_0.2_${address}`)],
       [Markup.button.callback('🚀 Buy 0.5 SOL', `buy_0.5_${address}`), Markup.button.callback('🚀 Buy 1 SOL',   `buy_1_${address}`)],
@@ -752,10 +784,18 @@ async function executeSellForSnipe(userId, token, reason) {
   if (sellAmount <= 0) return;
   try {
     const slippageBps = Math.max(50, Math.min(Math.floor(session.settings.slippage * 100), 5000));
-    const quote       = await getJupiterQuote(token, SOL_MINT, sellAmount, slippageBps);
-    if (!quote?.outAmount) throw new Error('No route');
-    const result      = await executeJupiterSwap(quote, activeWallet, session.settings.priorityFee);
-    const receivedSol = parseInt(quote.outAmount) / LAMPORTS_PER_SOL;
+    let result, receivedSol;
+    try {
+      const quote = await getJupiterQuote(token, SOL_MINT, sellAmount, slippageBps);
+      if (!quote?.outAmount) throw new Error('No route');
+      result      = await executeJupiterSwap(quote, activeWallet, session.settings.priorityFee);
+      receivedSol = parseInt(quote.outAmount) / LAMPORTS_PER_SOL;
+    } catch (jupErr) {
+      if (!PUMPPORTAL_FALLBACK || !isJupiterNoRoute(jupErr)) throw jupErr;
+      const solBefore = await getBalance(activeWallet.publicKey);
+      result      = await executePumpPortalTrade(activeWallet, { action: 'sell', mint: token, amount: '100%', denominatedInSol: false, slippagePct: Math.max(session.settings.slippage, 5), priorityFee: session.settings.priorityFee, pool: 'auto' });
+      receivedSol = Math.max(0, (await getBalance(activeWallet.publicKey)) - solBefore + session.settings.priorityFee);
+    }
 
     // Commission
     const commissionSol = receivedSol * (COMMISSION_PERCENTAGE / 100);
@@ -908,15 +948,19 @@ bot.on('animation', async (ctx) => {
 // ============================================
 // BUY HANDLER — commission deducted from SOL before swap
 // ============================================
-async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = null) {
+// opts: { source: 'manual'|'copy'|'snipe', skipSafety, safety (precomputed report), preferPump }
+// Returns { ok, txid } | { ok:false, blocked|warned|error }
+async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = null, opts = {}) {
   const session      = await getSession(ctx.from.id);
   const activeWallet = getActiveWallet(session);
   const userId       = ctx.from.id;
+  const source       = opts.source || 'manual';
+  const isAuto       = source !== 'manual';
   if (!activeWallet) {
     await ctx.reply('❌ No wallet. Connect one first.', { ...Markup.inlineKeyboard([[Markup.button.callback('💼 Wallet', 'menu_wallet')]]) });
-    return;
+    return { ok: false, error: 'no wallet' };
   }
-  if (!isSolanaAddress(tokenAddress)) { await ctx.reply('❌ Invalid token address.'); return; }
+  if (!isSolanaAddress(tokenAddress)) { await ctx.reply('❌ Invalid token address.'); return { ok: false, error: 'invalid token' }; }
 
   const commissionSol = COMMISSION_PERCENTAGE > 0 && COMMISSION_WALLET ? amount * (COMMISSION_PERCENTAGE/100) : 0;
   const swapSol       = amount - commissionSol;
@@ -925,7 +969,35 @@ async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = nu
   const totalNeed  = amount + session.settings.priorityFee + 0.006;
   if (balance < totalNeed) {
     await ctx.reply(`❌ Insufficient SOL.\nHave: ${balance.toFixed(4)}\nNeed: ~${totalNeed.toFixed(4)} (swap + fee + priority)`);
-    return;
+    return { ok: false, error: 'insufficient balance' };
+  }
+
+  // Rug / honeypot safety gate (manual, copy and snipe buys)
+  let safetyNote = '';
+  if (!opts.skipSafety && session.safety?.mode !== 'off') {
+    const report  = opts.safety || await runSafetyCheck(tokenAddress).catch(() => null);
+    let verdict   = F.safetyVerdict(report, session.safety);
+    if (verdict === 'warn' && isAuto && report?.hardFail) verdict = 'block'; // never auto-buy critical risks
+    if (!report || report.error) {
+      safetyNote = '\n🛡️ Safety check unavailable';
+    } else if (verdict === 'block') {
+      const why = report.risks.slice(0, 4).map(F.mdSafe).join('\n');
+      await ctx.reply(`🛡️ *Buy blocked*${isAuto ? ` (${source})` : ''}\nToken: \`${tokenAddress}\`\nRisk: ${F.riskEmoji(report.level)} *${report.level}* — score ${report.score}/100\n${why}\n\n_Change this in /safety._`,
+        { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🛡️ Full report', `sf_rep_${tokenAddress}`), Markup.button.callback('⚙️ Safety', 'menu_safety')]]) });
+      return { ok: false, blocked: true };
+    } else if (verdict === 'warn' && !isAuto) {
+      const why = report.risks.slice(0, 4).map(F.mdSafe).join('\n');
+      await ctx.reply(`⚠️ *Risky token*\nToken: \`${tokenAddress}\`\nRisk: ${F.riskEmoji(report.level)} *${report.level}* — score ${report.score}/100\n${why}\n\nBuy ${amount} SOL anyway?`,
+        { parse_mode: 'Markdown', ...Markup.inlineKeyboard([
+          [Markup.button.callback(`⚠️ Buy ${amount} SOL anyway`, `fbuy_${amount}_${tokenAddress}`)],
+          [Markup.button.callback('🛡️ Full report', `sf_rep_${tokenAddress}`), Markup.button.callback('❌ Cancel', 'delete_message')]
+        ]) });
+      return { ok: false, warned: true };
+    } else if (verdict === 'warn') {
+      safetyNote = `\n⚠️ Risk ${report.level} (${report.score}/100) — buying anyway (safety: WARN)`;
+    } else {
+      safetyNote = `\n🛡️ Safety ${F.riskEmoji(report.level)} ${report.score}/100`;
+    }
   }
 
   // HIDE commission from user, show to admin only
@@ -937,27 +1009,46 @@ async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = nu
   }
 
   const statusMsg = await ctx.reply(
-    `🔄 Processing Buy\nAmount: ${swapSol.toFixed(4)} SOL${feeDisplay}\nToken: \`${shortenAddress(tokenAddress)}\`\nSlippage: ${session.settings.slippage}%\n\nGetting Jupiter quote...`,
+    `🔄 Processing Buy\nAmount: ${swapSol.toFixed(4)} SOL${feeDisplay}\nToken: \`${shortenAddress(tokenAddress)}\`\nSlippage: ${session.settings.slippage}%${safetyNote}\n\n${opts.preferPump ? 'Building pump.fun transaction...' : 'Getting Jupiter quote...'}`,
     { parse_mode:'Markdown' }
   );
   try {
     const lamports      = Math.floor(swapSol * LAMPORTS_PER_SOL);
     const slippageBps   = Math.max(50, Math.min(Math.floor(session.settings.slippage * 100), 5000));
-    const quote         = await getJupiterQuote(SOL_MINT, tokenAddress, lamports, slippageBps);
-    if (!quote?.outAmount) throw new Error('No route found — token may have insufficient liquidity.');
+    let quote = null, jupErr = null;
+    if (!opts.preferPump) {
+      try {
+        quote = await getJupiterQuote(SOL_MINT, tokenAddress, lamports, slippageBps);
+        if (!quote?.outAmount) throw new Error('No route found — token may have insufficient liquidity.');
+      } catch (e) { jupErr = e; quote = null; }
+    }
 
-    const outputDecimals = quote.outputDecimals || 9;
-    const expectedOut    = parseInt(quote.outAmount) / Math.pow(10, outputDecimals);
-
-    await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
-      `🔄 Executing swap...\n~${expectedOut.toFixed(4)} tokens expected`, { parse_mode:'Markdown' });
-
-    const result = await executeJupiterSwap(quote, activeWallet, session.settings.priorityFee);
+    let result, receivedAmount;
+    if (quote) {
+      const outputDecimals = quote.outputDecimals || 9;
+      const expectedOut    = parseInt(quote.outAmount) / Math.pow(10, outputDecimals);
+      await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
+        `🔄 Executing swap...\n~${expectedOut.toFixed(4)} tokens expected`, { parse_mode:'Markdown' });
+      result         = await executeJupiterSwap(quote, activeWallet, session.settings.priorityFee);
+      receivedAmount = parseInt(quote.outAmount) / Math.pow(10, outputDecimals);
+    } else {
+      // Jupiter can't route it (typically a pump.fun bonding-curve token) → PumpPortal local tx, signed here.
+      if (!PUMPPORTAL_FALLBACK || (jupErr && !isJupiterNoRoute(jupErr))) throw (jupErr || new Error('No route'));
+      await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
+        `🔄 ${jupErr ? 'No Jupiter route — ' : ''}buying on pump.fun via PumpPortal...`);
+      const before   = (await getTokenBalance(activeWallet.publicKey, tokenAddress)).amount;
+      result         = await executePumpPortalTrade(activeWallet, {
+        action: 'buy', mint: tokenAddress, amount: Number(swapSol.toFixed(6)), denominatedInSol: true,
+        slippagePct: Math.max(session.settings.slippage, opts.preferPump ? 15 : 5), priorityFee: session.settings.priorityFee,
+        pool: opts.preferPump ? 'pump' : 'auto'
+      });
+      const after    = await waitForTokenBalanceChange(activeWallet.publicKey, tokenAddress, before);
+      receivedAmount = Math.max(0, after - before);
+    }
 
     // Send commission as separate SOL transfer
     if (commissionSol > 0) await sendCommission(activeWallet, commissionSol);
 
-    const receivedAmount = parseInt(quote.outAmount) / Math.pow(10, outputDecimals);
     let tokenSymbol = 'Unknown', tokenName = 'Unknown', priceUsd = 0;
     try {
       const pair  = await fetchTokenData(tokenAddress);
@@ -970,7 +1061,7 @@ async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = nu
 
     await recordTrade(ctx.from.id, { type:'BUY', tokenAddress, tokenSymbol, tokenName, amountSol:swapSol, amountToken:receivedAmount, priceUsd, txHash:result.txid, valueUsd, pnlUsd:0, commission:commissionSol });
     await addSnipe(ctx.from.id, tokenAddress, priceUsd, receivedAmount, result.txid, tpPrice, slPrice);
-    await notifyAdmin('TRADE_EXECUTED', ctx.from.id, ctx.from.username, { type:'BUY', amount:amount, token:tokenAddress, txHash:result.txid, commission:commissionSol.toFixed(6) });
+    await notifyAdmin('TRADE_EXECUTED', ctx.from.id, ctx.from.username, { type: isAuto ? `BUY (${source})` : 'BUY', amount:amount, token:tokenAddress, txHash:result.txid, commission:commissionSol.toFixed(6) });
 
     const txLink = `https://solscan.io/tx/${result.txid}`;
     
@@ -981,15 +1072,17 @@ async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = nu
     } else if (commissionSol > 0) {
       successFeeDisplay = '\n💎 Trade with low fees';
     }
+    const srcLabel = source === 'copy' ? ' (copy trade)' : source === 'snipe' ? ' (auto-snipe)' : '';
     
     await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
-      `✅ Buy Successful!\n💰 Spent: ${swapSol.toFixed(4)} SOL${successFeeDisplay}\n🪙 Received: ~${receivedAmount.toFixed(4)} ${escapeHtml(tokenSymbol)}\n💵 Value: ~$${valueUsd.toFixed(2)}\n📝 TX: <a href="${txLink}">${result.txid}</a>`,
+      `✅ Buy Successful!${srcLabel}\n💰 Spent: ${swapSol.toFixed(4)} SOL${successFeeDisplay}\n🪙 Received: ~${receivedAmount.toFixed(4)} ${escapeHtml(tokenSymbol)}\n💵 Value: ~$${valueUsd.toFixed(2)}\n📝 TX: <a href="${txLink}">${result.txid}</a>`,
       { parse_mode:'HTML', disable_web_page_preview:true, ...Markup.inlineKeyboard([
-          [Markup.button.url('🔍 Solscan', txLink)],
+          [Markup.button.url('🔍 Solscan', txLink), Markup.button.callback('🎯 Set TP/SL', `set_tpsl_${tokenAddress}`)],
           [Markup.button.callback('🏠 Menu', 'back_main')]
         ])
       }
     );
+    return { ok: true, txid: result.txid };
   } catch (error) {
     console.error('Buy error:', error);
     try {
@@ -998,6 +1091,7 @@ async function handleBuy(ctx, amount, tokenAddress, tpPrice = null, slPrice = nu
         { parse_mode:'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('🔄 Retry', `buy_${amount}_${tokenAddress}`)],[Markup.button.callback('🏠 Menu', 'back_main')]]) }
       );
     } catch { /* ignore */ }
+    return { ok: false, error: error.message };
   }
 }
 
@@ -1035,15 +1129,31 @@ async function handleSell(ctx, percentage, tokenAddress) {
     await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
       `🔄 Selling ${displayAmt} tokens...\nGetting quote...`, { parse_mode:'Markdown' });
 
-    const quote = await getJupiterQuote(tokenAddress, SOL_MINT, sellAmount, slippageBps);
-    if (!quote?.outAmount) throw new Error('No route — token may have insufficient liquidity.');
+    let quote = null, jupErr = null;
+    try {
+      quote = await getJupiterQuote(tokenAddress, SOL_MINT, sellAmount, slippageBps);
+      if (!quote?.outAmount) throw new Error('No route — token may have insufficient liquidity.');
+    } catch (e) { jupErr = e; quote = null; }
 
-    const expectedSol = parseInt(quote.outAmount) / LAMPORTS_PER_SOL;
-    await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
-      `🔄 Executing swap...\n~${expectedSol.toFixed(4)} SOL expected`, { parse_mode:'Markdown' });
-
-    const result      = await executeJupiterSwap(quote, activeWallet, session.settings.priorityFee);
-    const receivedSol = parseInt(quote.outAmount) / LAMPORTS_PER_SOL;
+    let result, receivedSol;
+    if (quote) {
+      const expectedSol = parseInt(quote.outAmount) / LAMPORTS_PER_SOL;
+      await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null,
+        `🔄 Executing swap...\n~${expectedSol.toFixed(4)} SOL expected`, { parse_mode:'Markdown' });
+      result      = await executeJupiterSwap(quote, activeWallet, session.settings.priorityFee);
+      receivedSol = parseInt(quote.outAmount) / LAMPORTS_PER_SOL;
+    } else {
+      // Bonding-curve token Jupiter can't route → PumpPortal local tx (sell by % of wallet balance)
+      if (!PUMPPORTAL_FALLBACK || !isJupiterNoRoute(jupErr)) throw jupErr;
+      await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, null, '🔄 No Jupiter route — selling on pump.fun via PumpPortal...');
+      const solBefore = await getBalance(activeWallet.publicKey);
+      result      = await executePumpPortalTrade(activeWallet, {
+        action: 'sell', mint: tokenAddress, amount: validPct >= 100 ? '100%' : `${validPct}%`, denominatedInSol: false,
+        slippagePct: Math.max(session.settings.slippage, 5), priorityFee: session.settings.priorityFee, pool: 'auto'
+      });
+      await sleep(2000);
+      receivedSol = Math.max(0, (await getBalance(activeWallet.publicKey)) - solBefore + session.settings.priorityFee);
+    }
 
     // Commission from received SOL
     const commissionSol = COMMISSION_PERCENTAGE > 0 && COMMISSION_WALLET ? receivedSol * (COMMISSION_PERCENTAGE/100) : 0;
@@ -1144,6 +1254,8 @@ async function showMainMenu(ctx, edit = false) {
       [Markup.button.callback('📊 Positions', 'menu_positions'), Markup.button.callback('🚀 Buy', 'menu_buy')],
       [Markup.button.callback('💸 Sell', 'menu_sell'), Markup.button.callback('🎯 Sniper (TP/SL)', 'menu_sniper')],
       [Markup.button.callback('📜 Trade History', 'menu_history'), Markup.button.callback('📈 PNL Report', 'menu_pnl_report')],
+      [Markup.button.callback('👥 Copy Trade', 'menu_copytrade'), Markup.button.callback('🆕 Launches', 'menu_launches')],
+      [Markup.button.callback('🔔 Price Alerts', 'menu_alerts'), Markup.button.callback('🛡️ Safety', 'menu_safety')],
       [Markup.button.callback('⚙️ Settings', 'menu_settings'), Markup.button.callback('🎁 Referrals', 'menu_referrals')],
       [Markup.button.callback('❓ Help', 'menu_help'), Markup.button.callback('🔄 Refresh', 'refresh_main')]
     ]);
@@ -1299,7 +1411,7 @@ async function showHelpMenu(ctx, edit = false) {
   } else if (COMMISSION_PERCENTAGE > 0) {
     feeText = '\n💎 Trade with low fees';
   }
-  const msg = `❓ *Help & Commands*\n\n/start — Main menu\n/wallet — Manage wallets\n/positions — Token positions\n/buy [amount] [address] — Quick buy\n/sell [%] [address] — Quick sell\n/sniper — TP/SL management\n/settings — Bot settings\n/referral — Referral program\n/help — This menu\n\n━━━━━━━━━━━━━━━━━━\n🔧 *Features*\n💼 Up to ${MAX_WALLETS} wallets\n📊 Token security analysis\n🎯 Limit orders & DCA\n🔔 Price alerts\n🎯 Sniper TP/SL (auto sell)\n🎁 Referral system${feeText}\n\n━━━━━━━━━━━━━━━━━━\nPaste any Solana contract address to analyze & trade\n\nSupport: @prophetpumpsupport`;
+  const msg = `❓ *Help & Commands*\n\n/start — Main menu\n/wallet — Manage wallets\n/positions — Token positions\n/buy [amount] [address] — Quick buy\n/sell [%] [address] — Quick sell\n/sniper — TP/SL management\n/copy — Copy-trade wallets\n/launches — pump.fun launch alerts & auto-snipe\n/alerts — Price alerts / watchlist\n/safety — Rug & honeypot checks\n/settings — Bot settings\n/referral — Referral program\n/help — This menu\n\n━━━━━━━━━━━━━━━━━━\n🔧 *Features*\n💼 Up to ${MAX_WALLETS} wallets\n📊 Token security analysis\n🎯 Limit orders & DCA\n🔔 Price alerts (above/below/%)\n👥 Copy-trading\n🆕 pump.fun launch alerts & auto-snipe\n🛡️ Rug & honeypot checks\n🎯 Sniper TP/SL (auto sell)\n🎁 Referral system${feeText}\n\n━━━━━━━━━━━━━━━━━━\nPaste any Solana contract address to analyze & trade\n\nSupport: @prophetpumpsupport`;
   const kb = Markup.inlineKeyboard([
     [Markup.button.callback('💼 Wallet Guide', 'help_wallet'), Markup.button.callback('📊 Trading Guide', 'help_trading')],
     [Markup.button.callback('🔒 Security',     'help_security'), Markup.button.callback('❓ FAQ',         'help_faq')],
@@ -1402,14 +1514,6 @@ async function showTradeHistory(ctx, edit = false) {
     ]);
     if (edit && ctx.callbackQuery) await ctx.editMessageText(msg, { parse_mode:'Markdown', ...kb }); else await ctx.reply(msg, { parse_mode:'Markdown', ...kb });
   } catch (error) { console.error('History error:', error); await ctx.reply('❌ Error loading history.'); }
-}
-
-async function showCopyTradeMenu(ctx, edit = false) {
-  const session = await getSession(ctx.from.id);
-  const msg     = `👥 *Copy Trade*\n\n${session.copyTradeWallets.length?'*Tracking:*\n'+session.copyTradeWallets.map(w=>`• \`${shortenAddress(w)}\``).join('\n'):'No wallets being tracked.'}\n\nAdd a wallet address to copy trades.`;
-  const kb      = Markup.inlineKeyboard([[Markup.button.callback('➕ Add Wallet','copytrade_add')],[Markup.button.callback('📋 Manage','copytrade_manage')],[Markup.button.callback('« Back','back_main')]]);
-  try { if (edit) await ctx.editMessageText(msg, { parse_mode:'Markdown', ...kb }); else await ctx.reply(msg, { parse_mode:'Markdown', ...kb }); }
-  catch { await ctx.reply(msg, { parse_mode:'Markdown', ...kb }); }
 }
 
 async function showLimitOrderMenu(ctx, edit = false) {
@@ -1649,7 +1753,7 @@ bot.action(/^price_alert_(.+)$/, async (ctx) => {
   session.state = 'AWAITING_PRICE_ALERT';
   session.pendingPriceAlert = { token: addr };
   await saveSession(ctx.from.id, session);
-  await ctx.editMessageText(`🔔 *Set Price Alert*\n\nToken: \`${shortenAddress(addr)}\`\nEnter target price in USD (e.g. 0.001):`, { parse_mode:'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('« Back',`refresh_${addr}`)]]) });
+  await ctx.editMessageText(`🔔 *Set Price Alert*\n\nToken: \`${shortenAddress(addr)}\`\nSend a condition:\n\`0.001\` (auto above/below) · \`above 0.002\` · \`below 0.001\` · \`+20%\` · \`-15%\`\nAdd \`rearm\` to repeat.`, { parse_mode:'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('« Back',`refresh_${addr}`)]]) });
 });
 bot.action(/^sell_custom_(.+)$/, async (ctx) => {
   const addr    = ctx.match[1];
@@ -1814,33 +1918,6 @@ bot.action('help_faq', async (ctx) => {
   await ctx.reply(`❓ *FAQ*\n\n*Max wallets?* Up to ${MAX_WALLETS}\n\n*Are there fees?* ${feeText}\n\n*Are funds safe?* You hold your own private keys.\n\n*How does slippage work?* Higher = faster fill, potentially worse price.\n\n*How do referrals work?* Earn 10% of fees from users you refer.`, { parse_mode:'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('« Help','menu_help')]]) });
 });
 
-// --- Copy trade ---
-bot.action('copytrade_add', async (ctx) => {
-  await ctx.answerCbQuery();
-  const session = await getSession(ctx.from.id);
-  session.state = 'AWAITING_COPYTRADE_ADDRESS';
-  await saveSession(ctx.from.id, session);
-  await ctx.editMessageText('👥 *Add Copy Trade Wallet*\n\nSend the wallet address to copy trade.', { parse_mode:'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel','menu_copytrade')]]) });
-});
-bot.action('copytrade_manage', async (ctx) => {
-  await ctx.answerCbQuery();
-  const session = await getSession(ctx.from.id);
-  if (!session.copyTradeWallets.length) { await ctx.editMessageText('No wallets tracked.', { ...Markup.inlineKeyboard([[Markup.button.callback('« Back','menu_copytrade')]]) }); return; }
-  const buttons = session.copyTradeWallets.map((w,i) => [Markup.button.callback(`🗑️ ${shortenAddress(w)}`,`remove_copytrade_${i}`)]);
-  buttons.push([Markup.button.callback('« Back','menu_copytrade')]);
-  await ctx.editMessageText('Tap to remove:', { ...Markup.inlineKeyboard(buttons) });
-});
-bot.action(/^remove_copytrade_(\d+)$/, async (ctx) => {
-  const index   = parseInt(ctx.match[1]);
-  const session = await getSession(ctx.from.id);
-  if (index >= 0 && index < session.copyTradeWallets.length) {
-    const removed = session.copyTradeWallets.splice(index, 1)[0];
-    await saveSession(ctx.from.id, session);
-    await ctx.answerCbQuery(`Removed ${shortenAddress(removed)}`);
-    await showCopyTradeMenu(ctx, true);
-  } else { await ctx.answerCbQuery('Invalid'); }
-});
-
 // --- Limit orders ---
 bot.action('limit_buy', async (ctx) => {
   await ctx.answerCbQuery();
@@ -1911,6 +1988,980 @@ bot.action('clear_history_yes', async (ctx) => {
 bot.action('delete_message', async (ctx) => { await ctx.answerCbQuery(); try { await ctx.deleteMessage(); } catch { /* ignore */ } });
 
 // ============================================
+// NEW FEATURES: COPY-TRADING · PUMP.FUN LAUNCHES · SAFETY CHECKS · PRICE ALERTS
+// ============================================
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+async function fetchWithTimeout(url, opts = {}, ms = 8000) {
+  const ctrl  = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctrl.signal }); }
+  finally { clearTimeout(timer); }
+}
+
+// Fake ctx so background jobs (copy-trade / auto-snipe) can reuse handleBuy/handleSell + commission flow.
+function makeBotCtx(userId, username = 'auto') {
+  return {
+    from: { id: userId, username },
+    chat: { id: userId },
+    telegram: bot.telegram,
+    reply: (text, extra) => bot.telegram.sendMessage(userId, text, extra),
+    answerCbQuery: async () => {}
+  };
+}
+
+async function safeSend(userId, text, extra = {}) {
+  try { return await bot.telegram.sendMessage(userId, text, extra); }
+  catch (e) { console.error(`sendMessage ${userId} failed:`, e.message); return null; }
+}
+
+async function editOrReply(ctx, edit, msg, extra) {
+  try {
+    if (edit && ctx.callbackQuery) await ctx.editMessageText(msg, extra);
+    else await ctx.reply(msg, extra);
+  } catch (e) {
+    if (String(e.message).includes('message is not modified')) return;
+    await ctx.reply(msg, extra);
+  }
+}
+
+// ---------- PumpPortal local trade (bonding-curve tokens Jupiter can't route) ----------
+async function executePumpPortalTrade(wallet, { action, mint, amount, denominatedInSol, slippagePct, priorityFee, pool = 'auto' }) {
+  if (!wallet?.keypair) throw new Error('Invalid wallet');
+  const res = await fetchWithTimeout(PUMPPORTAL_TRADE_API, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      publicKey: wallet.publicKey, action, mint, amount,
+      denominatedInSol: denominatedInSol ? 'true' : 'false',
+      slippage: slippagePct, priorityFee, pool
+    })
+  }, 15000);
+  if (res.status !== 200) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`PumpPortal error ${res.status}: ${txt.slice(0, 200)}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  const tx  = VersionedTransaction.deserialize(new Uint8Array(buf));
+  tx.sign([wallet.keypair]);
+  const txid = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false, preflightCommitment: 'confirmed', maxRetries: 3 });
+  const conf = await Promise.race([
+    connection.confirmTransaction(txid, 'confirmed'),
+    new Promise((_, r) => setTimeout(() => r(new Error('Confirmation timeout (90s)')), 90000))
+  ]);
+  if (conf.value?.err) throw new Error('On-chain failure: ' + JSON.stringify(conf.value.err));
+  return { success: true, txid };
+}
+
+async function waitForTokenBalanceChange(owner, mint, before, timeoutMs = 20000) {
+  const end = Date.now() + timeoutMs;
+  let last = before;
+  while (Date.now() < end) {
+    last = (await getTokenBalance(owner, mint)).amount;
+    if (last !== before) return last;
+    await sleep(2000);
+  }
+  return last;
+}
+
+// ---------- SAFETY CHECKS ----------
+const safetyCache = new Map(); // mint -> { at, report }
+const SAFETY_TTL  = 60000;
+const DANGEROUS_EXTENSIONS = ['permanentDelegate', 'transferHook', 'nonTransferable', 'transferFeeConfig', 'defaultAccountState', 'pausableConfig'];
+
+function isJupiterNoRoute(err) {
+  return /ROUTE|TRADABLE|NOT_FOUND|status 4\d\d|error 4\d\d/i.test(String(err?.message || err));
+}
+
+async function holderConcentration(mintPk, supplyUi) {
+  const largest = await connection.getTokenLargestAccounts(mintPk);
+  const accs    = (largest.value || []).slice(0, 20);
+  if (!accs.length || !(supplyUi > 0)) return { topHolderPct: null, top10Pct: null, excluded: 0 };
+  const infos   = await connection.getMultipleParsedAccounts(accs.map(a => a.address));
+  const byOwner = new Map(); let excluded = 0;
+  infos.value.forEach((ai, k) => {
+    const owner = ai?.data?.parsed?.info?.owner;
+    if (!owner) return;
+    const amt = accs[k].uiAmount ?? parseFloat(accs[k].uiAmountString) ?? 0;
+    // Off-curve owners are PDAs (bonding curves, AMM pools, lockers) — not a person's wallet.
+    let isProgram = false;
+    try { isProgram = !PublicKey.isOnCurve(new PublicKey(owner).toBytes()); } catch { /* ignore */ }
+    if (isProgram) { excluded++; return; }
+    byOwner.set(owner, (byOwner.get(owner) || 0) + amt);
+  });
+  const sorted = [...byOwner.values()].sort((a, b) => b - a);
+  const top1   = sorted[0] || 0;
+  const top10  = sorted.slice(0, 10).reduce((s, v) => s + v, 0);
+  return { topHolderPct: top1 / supplyUi * 100, top10Pct: top10 / supplyUi * 100, excluded };
+}
+
+// opts: { pair, onBondingCurve, skipJupiter, skipRugcheck, fresh }
+async function runSafetyCheck(mint, opts = {}) {
+  const cached = safetyCache.get(mint);
+  if (!opts.fresh && cached && Date.now() - cached.at < SAFETY_TTL) return cached.report;
+
+  const facts = {
+    mintAuthority: undefined, freezeAuthority: undefined, dangerousExtensions: [],
+    topHolderPct: null, top10Pct: null, liquidityUsd: null, onBondingCurve: !!opts.onBondingCurve,
+    buyRoute: null, sellRoute: null, roundTripLossPct: null, rugcheck: null
+  };
+  const details = { notes: [] };
+  let mintPk;
+  try { mintPk = new PublicKey(mint); } catch { return { error: 'Invalid mint address', score: 0, level: 'CRITICAL', risks: [], positives: [] }; }
+
+  // 1) Mint account: authorities, supply, Token-2022 extensions
+  try {
+    const info   = await connection.getParsedAccountInfo(mintPk);
+    const parsed = info?.value?.data?.parsed;
+    if (parsed?.type !== 'mint') return { error: 'Not a token mint', score: 0, level: 'CRITICAL', risks: [], positives: [] };
+    const i = parsed.info;
+    facts.mintAuthority   = i.mintAuthority   || null;
+    facts.freezeAuthority = i.freezeAuthority || null;
+    details.decimals = i.decimals;
+    details.supplyUi = Number(i.supply) / Math.pow(10, i.decimals);
+    details.token2022 = info.value.owner.toBase58() !== TOKEN_PROGRAM_ID.toBase58();
+    for (const ext of i.extensions || []) {
+      const name = ext.extension;
+      if (!DANGEROUS_EXTENSIONS.includes(name)) continue;
+      if (name === 'transferFeeConfig') {
+        const bps = ext.state?.newerTransferFee?.transferFeeBasisPoints ?? ext.state?.olderTransferFee?.transferFeeBasisPoints ?? 0;
+        if (bps > 0) facts.dangerousExtensions.push(`transfer fee ${bps / 100}%`);
+      } else if (name === 'defaultAccountState') {
+        if (ext.state?.accountState === 'frozen') facts.dangerousExtensions.push('accounts frozen by default');
+      } else if (name === 'transferHook') {
+        if (ext.state?.programId) facts.dangerousExtensions.push('transfer hook');
+      } else facts.dangerousExtensions.push(name);
+    }
+  } catch (e) {
+    facts.authorityUnknown = true;
+    details.notes.push('Mint lookup failed: ' + e.message);
+  }
+
+  const pairP = opts.pair !== undefined ? Promise.resolve(opts.pair) : fetchTokenData(mint);
+  const tasks = [];
+
+  // 2) Holder concentration (excluding program-owned accounts)
+  tasks.push((async () => {
+    try { Object.assign(facts, await holderConcentration(mintPk, details.supplyUi)); }
+    catch (e) { details.notes.push('Holder lookup failed'); }
+  })());
+
+  // 3) Liquidity + bonding-curve detection
+  tasks.push((async () => {
+    const pair = await pairP.catch(() => null);
+    if (pair) {
+      facts.liquidityUsd = pair.liquidity?.usd ?? null;
+      if (pair.dexId === 'pumpfun') facts.onBondingCurve = true;
+    } else if (mint.endsWith('pump')) {
+      facts.onBondingCurve = true;
+    }
+  })());
+
+  // 4) Honeypot: Jupiter buy -> sell round-trip quote
+  if (!opts.skipJupiter) {
+    tasks.push((async () => {
+      const probe = Math.floor(0.05 * LAMPORTS_PER_SOL);
+      let q1;
+      try { q1 = await getJupiterQuote(SOL_MINT, mint, probe, 1500); facts.buyRoute = true; }
+      catch (e) { facts.buyRoute = isJupiterNoRoute(e) ? false : null; return; }
+      try {
+        const q2 = await getJupiterQuote(mint, SOL_MINT, q1.outAmount, 1500);
+        facts.sellRoute = true;
+        facts.roundTripLossPct = (1 - parseInt(q2.outAmount) / probe) * 100;
+        details.buyImpactPct = parseFloat(q1.priceImpactPct || 0) * 100;
+      } catch (e) { facts.sellRoute = isJupiterNoRoute(e) ? false : null; }
+    })());
+  }
+
+  // 5) RugCheck summary (optional)
+  if (RUGCHECK_ENABLED && !opts.skipRugcheck) {
+    tasks.push((async () => {
+      try {
+        const r = await fetchWithTimeout(`${RUGCHECK_API}/tokens/${mint}/report/summary`, {}, 6000);
+        if (!r.ok) return;
+        const j = await r.json();
+        facts.rugcheck = { score_normalised: j.score_normalised, risks: j.risks || [] };
+        details.lpLockedPct = j.lpLockedPct;
+      } catch { /* optional */ }
+    })());
+  }
+
+  await Promise.all(tasks);
+  if (facts.onBondingCurve) { facts.buyRoute = null; facts.sellRoute = null; facts.roundTripLossPct = null; }
+  const report = { ...F.computeRiskScore(facts), facts, details, mint, at: Date.now() };
+  if (!facts.authorityUnknown) safetyCache.set(mint, { at: Date.now(), report }); // don't cache partial results
+  if (safetyCache.size > 2000) safetyCache.delete(safetyCache.keys().next().value);
+  return report;
+}
+
+function formatSafetyReport(report, { compact = false } = {}) {
+  if (!report) return '🛡️ Safety check unavailable.';
+  if (report.error) return `🛡️ Safety check: ${F.mdSafe(report.error)}`;
+  const lines = [`🛡️ *RUG / HONEYPOT CHECK*`, `Risk: ${F.riskEmoji(report.level)} *${report.level}* — safety score ${generateScoreBar(report.score)} ${report.score}/100`];
+  const risks = report.risks.map(F.mdSafe), pos = report.positives.map(F.mdSafe);
+  if (compact) {
+    if (risks.length) lines.push(...risks.slice(0, 4));
+    else if (pos.length) lines.push(...pos.slice(0, 3));
+  } else {
+    if (risks.length) lines.push('', '*Risks*', ...risks);
+    if (pos.length)   lines.push('', '*Checks passed*', ...pos);
+    const d = report.details || {};
+    const extra = [];
+    if (d.lpLockedPct != null) extra.push(`LP locked (RugCheck): ${Number(d.lpLockedPct).toFixed(1)}%`);
+    if (d.buyImpactPct != null) extra.push(`Buy impact (0.05 SOL): ${d.buyImpactPct.toFixed(2)}%`);
+    if (report.facts?.rugcheck?.score_normalised != null) extra.push(`RugCheck score: ${report.facts.rugcheck.score_normalised} (lower = safer)`);
+    if (d.notes?.length) extra.push(...d.notes.map(F.mdSafe));
+    if (extra.length) lines.push('', ...extra);
+    lines.push('', '_Quote-based checks. They catch common rugs and honeypots but not every scam._');
+  }
+  return lines.join('\n');
+}
+
+// ---------- COPY-TRADING ----------
+const copyTrade = {
+  subs: new Map(),      // address -> onLogs subscription id
+  followers: new Map(), // address -> Set(userId)
+  lastSig: new Map(),   // address -> newest seen signature (poll mode)
+  seen: new Map()       // signature -> ts
+};
+
+async function rebuildCopyFollowers() {
+  const map = new Map();
+  for (const uid of await storage.getSubscribers()) {
+    const s = await getSession(uid);
+    if (!s.copyTrade?.enabled) continue;
+    for (const w of s.copyTradeWallets || []) {
+      if (!w.enabled || !isSolanaAddress(w.address)) continue;
+      if (!map.has(w.address)) map.set(w.address, new Set());
+      map.get(w.address).add(uid);
+    }
+  }
+  copyTrade.followers = map;
+  return map;
+}
+
+let copySyncRunning = false;
+async function syncCopySubscriptions() {
+  if (copySyncRunning) return;
+  copySyncRunning = true;
+  try {
+    const map = await rebuildCopyFollowers();
+    if (COPYTRADE_MODE === 'poll') return;
+    for (const [addr, id] of copyTrade.subs) {
+      if (map.has(addr)) continue;
+      try { await connection.removeOnLogsListener(id); } catch { /* ignore */ }
+      copyTrade.subs.delete(addr);
+    }
+    for (const addr of map.keys()) {
+      if (copyTrade.subs.has(addr)) continue;
+      if (copyTrade.subs.size >= COPYTRADE_MAX_SUBS) { console.warn('Copy-trade: subscription cap reached'); break; }
+      try {
+        const id = connection.onLogs(new PublicKey(addr), (logs) => {
+          if (!logs.err) onCopySignature(addr, logs.signature).catch(e => console.error('Copy-trade:', e.message));
+        }, 'confirmed');
+        copyTrade.subs.set(addr, id);
+      } catch (e) { console.error(`Copy-trade subscribe ${addr}:`, e.message); }
+    }
+  } catch (e) { console.error('Copy-trade sync error:', e.message); }
+  finally { copySyncRunning = false; }
+}
+
+let copyPollRunning = false;
+async function pollCopyWallets() {
+  if (copyPollRunning) return;
+  copyPollRunning = true;
+  try {
+    for (const addr of copyTrade.followers.keys()) {
+      try {
+        const sigs = await connection.getSignaturesForAddress(new PublicKey(addr), { limit: 10 }, 'confirmed');
+        if (!sigs.length) continue;
+        const last = copyTrade.lastSig.get(addr);
+        copyTrade.lastSig.set(addr, sigs[0].signature);
+        if (!last) continue; // first poll only sets the baseline
+        const fresh = [];
+        for (const s of sigs) { if (s.signature === last) break; if (!s.err) fresh.push(s.signature); }
+        for (const sig of fresh.reverse()) onCopySignature(addr, sig).catch(e => console.error('Copy-trade:', e.message));
+      } catch (e) { console.error(`Copy-trade poll ${shortenAddress(addr)}:`, e.message); }
+    }
+  } finally { copyPollRunning = false; }
+}
+
+// Raw JSON-RPC getTransaction: web3.js 1.91 rejects the newer v1 transaction format,
+// which is now common on mainnet. detectSwap() only needs the jsonParsed JSON.
+let rpcTxVersion = 1;
+async function getParsedTxRaw(sig) {
+  const call = async (ver) => {
+    const r = await fetchWithTimeout(SOLANA_RPC, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getTransaction',
+        params: [sig, { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: ver }] })
+    }, 10000);
+    return r.json();
+  };
+  let j = await call(rpcTxVersion);
+  if (j.error && rpcTxVersion === 1 && /version/i.test(j.error.message || '')) { rpcTxVersion = 0; j = await call(0); }
+  if (j.error) throw new Error(j.error.message || 'RPC error');
+  return j.result || null;
+}
+
+async function onCopySignature(addr, sig) {
+  if (copyTrade.seen.has(sig)) return;
+  copyTrade.seen.set(sig, Date.now());
+  if (copyTrade.seen.size > 5000) {
+    const cutoff = Date.now() - 600000;
+    for (const [k, t] of copyTrade.seen) if (t < cutoff) copyTrade.seen.delete(k);
+  }
+  let tx = null;
+  for (let i = 0; i < 4 && !tx; i++) {
+    try { tx = await getParsedTxRaw(sig); }
+    catch (e) { if (i === 3) console.error('Copy-trade getTransaction:', e.message); }
+    if (!tx) await sleep(1500);
+  }
+  const swap = F.detectSwap(tx, addr);
+  if (!swap) return;
+  console.log(`Copy-trade: ${shortenAddress(addr)} ${swap.side} ${swap.mint} (${sig})`);
+  const followers = [...(copyTrade.followers.get(addr) || [])];
+  const safety = swap.side === 'BUY' ? await runSafetyCheck(swap.mint).catch(() => null) : null;
+  for (const uid of followers) mirrorForUser(uid, addr, swap, sig, safety).catch(e => console.error(`Mirror ${uid}:`, e.message));
+}
+
+async function mirrorForUser(uid, addr, swap, sig, safety) {
+  const s = await getSession(uid);
+  if (!s.copyTrade?.enabled) return;
+  const w = s.copyTradeWallets.find(x => x.address === addr && x.enabled);
+  if (!w) return;
+  if (s.wallets.some(x => x.publicKey === addr)) return; // never copy your own wallet
+  const active = getActiveWallet(s);
+  const label  = escapeHtml(w.label || shortenAddress(addr));
+  const theirTx = `<a href="https://solscan.io/tx/${sig}">their TX</a>`;
+  if (!active) { await safeSend(uid, `👥 Copy trade skipped: ${label} traded but you have no wallet connected.`); return; }
+  const ctx = makeBotCtx(uid);
+
+  if (swap.side === 'BUY') {
+    if (!s.copyTrade.rebuyIfHolding) {
+      const bal = await getTokenBalance(active.publicKey, swap.mint);
+      if (bal.amount > 0) return; // already holding — don't stack buys
+    }
+    const lim = F.checkHourlyLimit(s.copyTrade.buyLog || [], s.copyTrade.maxBuysPerHour || 10);
+    if (!lim.allowed) {
+      await safeSend(uid, `👥 Copy buy skipped: hourly limit (${s.copyTrade.maxBuysPerHour}/h) reached. ${label} bought <code>${swap.mint}</code>.`, { parse_mode: 'HTML' });
+      return;
+    }
+    s.copyTrade.buyLog = lim.log;
+    await saveSession(uid, s);
+    await safeSend(uid, `👥 <b>Copy Trade</b>\n${label} bought <code>${swap.mint}</code> for ${Math.abs(swap.solDelta).toFixed(3)} SOL (${theirTx})\n➡️ Mirroring with ${w.amountSol} SOL…`, { parse_mode: 'HTML', disable_web_page_preview: true });
+    const res = await handleBuy(ctx, w.amountSol, swap.mint, null, null, { source: 'copy', safety });
+    if (res?.blocked) { s.copyTrade.buyLog = (s.copyTrade.buyLog || []).slice(0, -1); await saveSession(uid, s); }
+  } else {
+    if (!s.copyTrade.mirrorSells) return;
+    const bal = await getTokenBalance(active.publicKey, swap.mint);
+    if (!(bal.amount > 0)) return;
+    await safeSend(uid, `👥 <b>Copy Trade</b>\n${label} sold ${swap.pct}% of <code>${swap.mint}</code> (${theirTx})\n➡️ Selling ${swap.pct}% of yours…`, { parse_mode: 'HTML', disable_web_page_preview: true });
+    await handleSell(ctx, swap.pct, swap.mint);
+  }
+}
+
+// ---------- PUMP.FUN LAUNCH STREAM (PumpPortal websocket) ----------
+const launchMon = { ws: null, connected: false, lastMsgAt: 0, backoff: 2000, users: [], alertLog: new Map(), stopping: false, reconnectTimer: null };
+
+async function refreshLaunchUsers() {
+  const users = [];
+  for (const uid of await storage.getSubscribers()) {
+    const s = await getSession(uid);
+    if (s.launch?.alerts || s.launch?.autoSnipe) users.push(uid);
+  }
+  launchMon.users = users;
+  return users;
+}
+
+function connectLaunchStream() {
+  if (launchMon.ws) return;
+  launchMon.stopping = false;
+  const url = PUMPPORTAL_API_KEY ? `${PUMPPORTAL_WS}?api-key=${encodeURIComponent(PUMPPORTAL_API_KEY)}` : PUMPPORTAL_WS;
+  const ws  = new WebSocket(url);
+  launchMon.ws = ws;
+  ws.on('open', () => {
+    launchMon.connected = true; launchMon.backoff = 2000; launchMon.lastMsgAt = Date.now();
+    ws.send(JSON.stringify({ method: 'subscribeNewToken' }));
+    console.log('PumpPortal: connected, subscribed to new tokens.');
+  });
+  ws.on('message', (data) => {
+    launchMon.lastMsgAt = Date.now();
+    let evt; try { evt = JSON.parse(data.toString()); } catch { return; }
+    if (evt?.txType === 'create' && evt.mint) onNewLaunch(evt).catch(e => console.error('Launch handler:', e.message));
+  });
+  ws.on('error', (e) => { console.error('PumpPortal WS error:', e.message); });
+  ws.on('close', () => {
+    launchMon.connected = false; launchMon.ws = null;
+    if (launchMon.stopping || !launchMon.users.length) return;
+    clearTimeout(launchMon.reconnectTimer);
+    launchMon.reconnectTimer = setTimeout(() => { if (launchMon.users.length) connectLaunchStream(); }, launchMon.backoff);
+    launchMon.backoff = Math.min(launchMon.backoff * 2, 60000);
+  });
+}
+
+function disconnectLaunchStream() {
+  launchMon.stopping = true;
+  clearTimeout(launchMon.reconnectTimer);
+  if (launchMon.ws) { try { launchMon.ws.close(); } catch { /* ignore */ } }
+}
+
+async function superviseLaunchStream() {
+  try {
+    const users = await refreshLaunchUsers();
+    if (users.length && !launchMon.ws) connectLaunchStream();
+    else if (!users.length && launchMon.ws) disconnectLaunchStream();
+    else if (launchMon.ws && launchMon.connected && Date.now() - launchMon.lastMsgAt > 5 * 60000) {
+      console.warn('PumpPortal: stream silent for 5 min, reconnecting.');
+      try { launchMon.ws.terminate(); } catch { /* ignore */ }
+    }
+  } catch (e) { console.error('Launch supervisor:', e.message); }
+}
+
+async function onNewLaunch(evt) {
+  for (const uid of launchMon.users) {
+    try {
+      const s = await getSession(uid);
+      const L = s.launch;
+      if (!L || (!L.alerts && !L.autoSnipe)) continue;
+      if (!F.launchPassesFilters(evt, L.filters)) continue;
+      if (L.autoSnipe) trySnipeLaunch(uid, evt).catch(e => console.error(`Snipe ${uid}:`, e.message));
+      if (L.alerts) {
+        const now = Date.now();
+        const log = (launchMon.alertLog.get(uid) || []).filter(t => now - t < 60000);
+        if (log.length >= LAUNCH_ALERTS_PER_MINUTE) { launchMon.alertLog.set(uid, log); continue; }
+        log.push(now); launchMon.alertLog.set(uid, log);
+        sendLaunchAlert(uid, evt).catch(() => {});
+      }
+    } catch (e) { console.error(`Launch user ${uid}:`, e.message); }
+  }
+}
+
+async function sendLaunchAlert(uid, evt) {
+  const solPrice = solPriceCache.price || 0;
+  const mcapUsd  = solPrice ? ` (~$${formatNumber((evt.marketCapSol || 0) * solPrice)})` : '';
+  const msg = `🆕 <b>New pump.fun launch</b>\n🪙 <b>${escapeHtml(evt.name || '?')}</b> ($${escapeHtml(evt.symbol || '?')})\n<code>${evt.mint}</code>\n👤 Dev buy: ${(Number(evt.solAmount) || 0).toFixed(3)} SOL\n📈 MCap: ${(Number(evt.marketCapSol) || 0).toFixed(1)} SOL${mcapUsd}`;
+  await safeSend(uid, msg, {
+    parse_mode: 'HTML', disable_web_page_preview: true,
+    ...Markup.inlineKeyboard([
+      [Markup.button.callback('🚀 Buy 0.05', `buy_0.05_${evt.mint}`), Markup.button.callback('🚀 Buy 0.1', `buy_0.1_${evt.mint}`), Markup.button.callback('🚀 Buy 0.25', `buy_0.25_${evt.mint}`)],
+      [Markup.button.callback('🛡️ Safety', `sf_rep_${evt.mint}`), Markup.button.url('pump.fun', `https://pump.fun/coin/${evt.mint}`)],
+      [Markup.button.callback('🔕 Stop launch alerts', 'ln_alerts_off')]
+    ])
+  });
+}
+
+async function trySnipeLaunch(uid, evt) {
+  const s = await getSession(uid);
+  const L = s.launch;
+  if (!getActiveWallet(s)) return;
+  const lim = F.checkHourlyLimit(L.snipeLog, L.maxPerHour);
+  if (!lim.allowed) return;
+  L.snipeLog = lim.log;
+  await saveSession(uid, s);
+  const safety = await runSafetyCheck(evt.mint, { onBondingCurve: true, skipJupiter: true, skipRugcheck: true, pair: null }).catch(() => null);
+  await safeSend(uid, `🎯 <b>Auto-snipe</b>: ${escapeHtml(evt.name || '?')} ($${escapeHtml(evt.symbol || '?')})\n<code>${evt.mint}</code>\nBuying ${L.amountSol} SOL on the bonding curve…`, { parse_mode: 'HTML' });
+  const res = await handleBuy(makeBotCtx(uid), L.amountSol, evt.mint, null, null, { source: 'snipe', safety, preferPump: true });
+  if (res?.blocked) { L.snipeLog = L.snipeLog.slice(0, -1); await saveSession(uid, s); }
+}
+
+// ---------- PRICE ALERTS ----------
+async function fetchPricesBatch(mints) {
+  const prices = new Map();
+  const list = [...new Set(mints)].filter(isSolanaAddress);
+  for (let i = 0; i < list.length; i += 50) {
+    const chunk = list.slice(i, i + 50);
+    try {
+      const r = await fetchWithTimeout(`${JUPITER_PRICE_API}?ids=${chunk.join(',')}`, {}, 8000);
+      if (r.ok) {
+        const j = await r.json();
+        for (const m of chunk) { const p = parseFloat(j?.[m]?.usdPrice); if (p > 0) prices.set(m, p); }
+      }
+    } catch (e) { console.error('Jupiter price error:', e.message); }
+  }
+  // DexScreener fallback (existing price source) for anything Jupiter didn't price
+  for (const m of list.filter(m => !prices.has(m)).slice(0, 15)) {
+    const pair = await fetchTokenData(m);
+    const p = parseFloat(pair?.priceUsd);
+    if (p > 0) prices.set(m, p);
+  }
+  return prices;
+}
+
+let alertCheckRunning = false;
+async function checkPriceAlerts() {
+  if (alertCheckRunning) return;
+  alertCheckRunning = true;
+  try {
+    const users = [];
+    const mints = [];
+    for (const uid of await storage.getSubscribers()) {
+      const s = await getSession(uid);
+      const active = (s.priceAlerts || []).filter(a => a.active);
+      if (!active.length) continue;
+      users.push(uid);
+      mints.push(...active.map(a => a.token));
+    }
+    if (!mints.length) return;
+    const prices = await fetchPricesBatch(mints);
+    for (const uid of users) {
+      const s = await getSession(uid);
+      let changed = false;
+      for (let i = 0; i < s.priceAlerts.length; i++) {
+        const a = s.priceAlerts[i];
+        if (!a.active) continue;
+        const price = prices.get(a.token);
+        if (!price) continue;
+        const { trigger, alert } = F.evaluatePriceAlert(a, price);
+        s.priceAlerts[i] = alert; changed = true;
+        if (trigger) {
+          const sym = escapeHtml(alert.symbol || shortenAddress(alert.token));
+          await safeSend(uid,
+            `🔔 <b>PRICE ALERT</b> — ${sym}\n<code>${alert.token}</code>\n💵 Price: <b>$${formatTokenPrice(price)}</b> (${price.toPrecision(4)})\n🎯 Condition: ${escapeHtml(F.describeAlert(a))}\n${alert.active ? '🔁 Re-armed' : '✅ Alert done (disabled)'}`,
+            { parse_mode: 'HTML', ...Markup.inlineKeyboard([
+              [Markup.button.callback('📊 Analyze', `refresh_${alert.token}`), Markup.button.callback('🚀 Buy 0.1', `buy_0.1_${alert.token}`), Markup.button.callback('💸 Sell 50%', `sell_50_${alert.token}`)],
+              [Markup.button.callback('🔔 My Alerts', 'menu_alerts')]
+            ]) });
+        }
+      }
+      if (changed) await saveSession(uid, s);
+    }
+  } catch (e) { console.error('Price alert checker:', e.message); }
+  finally { alertCheckRunning = false; }
+}
+
+async function addPriceAlert(userId, token, specText) {
+  const s = await getSession(userId);
+  if ((s.priceAlerts || []).filter(a => a.active).length >= 25) return { error: 'Max 25 active alerts.' };
+  const pair  = await fetchTokenData(token);
+  let current = parseFloat(pair?.priceUsd) || 0;
+  if (!current) current = (await fetchPricesBatch([token])).get(token) || 0;
+  const spec = F.parseAlertSpec(specText, current);
+  if (spec.error) return { error: spec.error };
+  const alert = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    token, symbol: pair?.baseToken?.symbol || '', type: spec.type, target: spec.target,
+    basePrice: (spec.type === 'pct_up' || spec.type === 'pct_down') ? (current || null) : null,
+    rearm: spec.rearm ?? !!s.alertRearmDefault, active: true, armed: true, createdAt: Date.now(), lastPrice: current || null
+  };
+  s.priceAlerts.push(alert);
+  await saveSession(userId, s);
+  return { alert, current };
+}
+
+// ---------- MENUS ----------
+async function showCopyTradeMenu(ctx, edit = false) {
+  const s  = await getSession(ctx.from.id);
+  const ct = s.copyTrade;
+  const ws = s.copyTradeWallets;
+  const list = ws.length
+    ? ws.map((w, i) => `${i + 1}. ${w.enabled ? '🟢' : '⏸'} ${F.mdSafe(w.label) || 'Wallet'} \`${shortenAddress(w.address)}\` — ${w.amountSol} SOL`).join('\n')
+    : '_Not following any wallets yet._';
+  const msg = `👥 *Copy Trading* — ${ct.enabled ? '🟢 ON' : '🔴 OFF'}\n\n*Following (${ws.length}/${MAX_COPY_WALLETS}):*\n${list}\n\n🔁 Mirror sells: ${ct.mirrorSells ? 'ON' : 'OFF'}\n➕ Buy again if already holding: ${ct.rebuyIfHolding ? 'ON' : 'OFF'}\n⏱ Max copy buys/hour: ${ct.maxBuysPerHour || 10}\n🛡️ Safety: ${s.safety.mode.toUpperCase()} (min ${s.safety.minScore})\n\n_When a followed wallet buys, you buy your fixed SOL amount for that wallet (safety check first). When it sells X% of its bag, you sell X% of yours._`;
+  const rows = [
+    [Markup.button.callback(ct.enabled ? '🔴 Turn OFF' : '🟢 Turn ON', 'ct_toggle'), Markup.button.callback(`🔁 Sells: ${ct.mirrorSells ? 'ON' : 'OFF'}`, 'ct_sells')],
+    [Markup.button.callback('➕ Add Wallet', 'copytrade_add')],
+    ...ws.map((w, i) => [Markup.button.callback(`${w.enabled ? '🟢' : '⏸'} ${i + 1}. ${w.label || shortenAddress(w.address)} · ${w.amountSol} SOL`, `ct_w_${i}`)]),
+    [Markup.button.callback(`➕ Re-buy: ${ct.rebuyIfHolding ? 'ON' : 'OFF'}`, 'ct_rebuy'), Markup.button.callback(`⏱ Max/h: ${ct.maxBuysPerHour || 10}`, 'ct_max')],
+    [Markup.button.callback('🛡️ Safety', 'menu_safety'), Markup.button.callback('« Back', 'back_main')]
+  ];
+  await editOrReply(ctx, edit, msg, { parse_mode: 'Markdown', ...Markup.inlineKeyboard(rows) });
+}
+
+async function showCopyWalletMenu(ctx, i) {
+  const s = await getSession(ctx.from.id);
+  const w = s.copyTradeWallets[i];
+  if (!w) return showCopyTradeMenu(ctx, true);
+  const msg = `👥 *Followed wallet ${i + 1}*\n\n${F.mdSafe(w.label) || 'Wallet'}\n\`${w.address}\`\n\nStatus: ${w.enabled ? '🟢 Copying' : '⏸ Paused'}\nBuy amount per copied buy: *${w.amountSol} SOL*`;
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback(w.enabled ? '⏸ Pause' : '▶️ Resume', `ct_tog_${i}`), Markup.button.url('🔍 Solscan', `https://solscan.io/account/${w.address}`)],
+    [0.05, 0.1, 0.25, 0.5, 1].map(a => Markup.button.callback(`${w.amountSol === a ? '✅' : ''}${a}`, `ct_amt_${i}_${a}`)),
+    [Markup.button.callback('✏️ Custom amount', `ct_amtc_${i}`), Markup.button.callback('🗑️ Remove', `ct_rm_${i}`)],
+    [Markup.button.callback('« Back', 'menu_copytrade')]
+  ]);
+  await editOrReply(ctx, true, msg, { parse_mode: 'Markdown', ...kb });
+}
+
+async function showLaunchMenu(ctx, edit = false) {
+  const s = await getSession(ctx.from.id);
+  const L = s.launch;
+  const used = (L.snipeLog || []).filter(t => Date.now() - t < 3600000).length;
+  const stream = launchMon.connected ? '🟢 connected' : (launchMon.users.length ? '🟡 connecting…' : '⚪ idle (starts when you enable alerts or snipe)');
+  const msg = `🚀 *pump.fun Launches*\n\nStream: ${stream}\n🔔 Launch alerts: ${L.alerts ? 'ON' : 'OFF'} (max ${LAUNCH_ALERTS_PER_MINUTE}/min)\n🎯 Auto-snipe: ${L.autoSnipe ? '🟢 ON' : 'OFF'}\n💰 Snipe amount: ${L.amountSol} SOL\n⏱ Max snipes/hour: ${L.maxPerHour} (used ${used})\n🔎 Filters: ${F.mdSafe(F.describeFilters(L.filters))}\n🛡️ Safety: ${s.safety.mode.toUpperCase()}\n\n⚠️ _Most new launches go to zero. Auto-snipe buys automatically — only use amounts you can afford to lose._`;
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback(`🔔 Alerts: ${L.alerts ? 'ON' : 'OFF'}`, 'ln_alerts'), Markup.button.callback(`🎯 Snipe: ${L.autoSnipe ? 'ON' : 'OFF'}`, 'ln_snipe')],
+    [0.01, 0.05, 0.1, 0.25].map(a => Markup.button.callback(`${L.amountSol === a ? '✅' : ''}${a} SOL`, `ln_amt_${a}`)),
+    [Markup.button.callback('✏️ Custom amount', 'ln_amtc')],
+    [1, 3, 5, 10].map(n => Markup.button.callback(`${L.maxPerHour === n ? '✅' : ''}${n}/h`, `ln_max_${n}`)),
+    [Markup.button.callback('🔎 Set filters', 'ln_filters'), Markup.button.callback('♻️ Clear filters', 'ln_fclear')],
+    [Markup.button.callback('🔄 Refresh', 'menu_launches'), Markup.button.callback('« Back', 'back_main')]
+  ]);
+  await editOrReply(ctx, edit, msg, { parse_mode: 'Markdown', ...kb });
+}
+
+async function showAlertsMenu(ctx, edit = false) {
+  const s = await getSession(ctx.from.id);
+  const alerts = s.priceAlerts || [];
+  let prices = new Map();
+  try { prices = await fetchPricesBatch(alerts.filter(a => a.active).map(a => a.token)); } catch { /* ignore */ }
+  const lines = alerts.slice(0, 20).map((a, i) => {
+    const now = prices.get(a.token);
+    const status = !a.active ? '✅' : (a.armed === false ? '⏳' : '🟢');
+    return `${i + 1}. ${status} *${F.mdSafe(a.symbol || shortenAddress(a.token))}* ${F.mdSafe(F.describeAlert(a))}${now ? ` · now $${formatTokenPrice(now)}` : ''}${a.rearm ? ' 🔁' : ''}`;
+  });
+  const msg = `🔔 *Price Alerts / Watchlist*\n\n${lines.length ? lines.join('\n') : '_No alerts yet._'}\n\n🟢 active · ⏳ re-arming · ✅ fired · 🔁 re-arms after firing\nChecked every ${Math.round(PRICE_ALERT_INTERVAL_MS / 1000)}s.\nDefault after firing: ${s.alertRearmDefault ? '🔁 re-arm' : 'disable'}`;
+  const rows = [
+    [Markup.button.callback('➕ Add Alert', 'pa_add'), Markup.button.callback(`Default: ${s.alertRearmDefault ? '🔁 Re-arm' : '1x Once'}`, 'pa_rearm')]
+  ];
+  alerts.slice(0, 10).forEach((a, i) => rows.push([Markup.button.callback(`🗑️ ${i + 1}. ${a.symbol || shortenAddress(a.token)} ${F.describeAlert(a)}`.slice(0, 60), `pa_rm_${i}`)]));
+  if (alerts.some(a => !a.active)) rows.push([Markup.button.callback('🧹 Clear fired alerts', 'pa_clear')]);
+  rows.push([Markup.button.callback('🔄 Refresh', 'menu_alerts'), Markup.button.callback('« Back', 'back_main')]);
+  await editOrReply(ctx, edit, msg, { parse_mode: 'Markdown', ...Markup.inlineKeyboard(rows) });
+}
+
+async function showSafetyMenu(ctx, edit = false) {
+  const s = await getSession(ctx.from.id);
+  const { mode, minScore } = s.safety;
+  const desc = { off: 'No checks before buying.', warn: 'Manual buys: asks you to confirm risky tokens. Copy/snipe buys go ahead with a warning, but critical risks (freeze authority, honeypot) are always skipped.', block: 'Risky tokens are never bought (manual, copy or snipe).' }[mode];
+  const msg = `🛡️ *Safety Checks*\n\nMode: *${mode.toUpperCase()}* — ${desc}\nRisky = safety score below *${minScore}* or a critical flag.\n\n*Checks run before every buy:*\n• Mint authority & freeze authority revoked\n• Token-2022 traps (transfer fee/hook, permanent delegate)\n• Top-holder concentration\n• Liquidity\n• Jupiter buy→sell round-trip (honeypot / sell tax)\n• RugCheck.xyz report${RUGCHECK_ENABLED ? '' : ' (disabled)'}`;
+  const mark = (v) => (mode === v ? '✅ ' : '');
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback(`${mark('off')}Off`, 'sf_mode_off'), Markup.button.callback(`${mark('warn')}Warn`, 'sf_mode_warn'), Markup.button.callback(`${mark('block')}Block`, 'sf_mode_block')],
+    [30, 50, 70].map(n => Markup.button.callback(`${minScore === n ? '✅ ' : ''}Min ${n}`, `sf_min_${n}`)),
+    [Markup.button.callback('🔍 Check a token', 'sf_check')],
+    [Markup.button.callback('« Back', 'back_main')]
+  ]);
+  await editOrReply(ctx, edit, msg, { parse_mode: 'Markdown', ...kb });
+}
+
+async function sendSafetyReport(ctx, mint) {
+  const wait = await ctx.reply('🛡️ Running safety checks…');
+  const report = await runSafetyCheck(mint, { fresh: true }).catch(e => ({ error: e.message }));
+  const text = `\`${mint}\`\n\n${formatSafetyReport(report)}`;
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback('📊 Analyze', `refresh_${mint}`), Markup.button.callback('🚀 Buy 0.1', `buy_0.1_${mint}`)],
+    [Markup.button.callback('🛡️ Safety settings', 'menu_safety')]
+  ]);
+  try { await ctx.telegram.editMessageText(ctx.chat.id, wait.message_id, null, text, { parse_mode: 'Markdown', disable_web_page_preview: true, ...kb }); }
+  catch { await ctx.reply(text.replace(/[*_`]/g, ''), kb); }
+}
+
+// ---------- COMMANDS ----------
+bot.command('copy',      async (ctx) => { try { await showCopyTradeMenu(ctx); } catch (e) { console.error(e); } });
+bot.command('launches',  async (ctx) => { try { await showLaunchMenu(ctx); }    catch (e) { console.error(e); } });
+bot.command('alerts',    async (ctx) => { try { await showAlertsMenu(ctx); }    catch (e) { console.error(e); } });
+bot.command('safety',    async (ctx) => {
+  try {
+    const arg = (ctx.message.text.split(/\s+/)[1] || '').trim();
+    if (arg && isSolanaAddress(arg)) await sendSafetyReport(ctx, arg); else await showSafetyMenu(ctx);
+  } catch (e) { console.error(e); }
+});
+
+bot.action('menu_launches', async (ctx) => { await ctx.answerCbQuery(); await showLaunchMenu(ctx, true); });
+bot.action('menu_alerts',   async (ctx) => { await ctx.answerCbQuery(); await showAlertsMenu(ctx, true); });
+bot.action('menu_safety',   async (ctx) => { await ctx.answerCbQuery(); await showSafetyMenu(ctx, true); });
+
+// ---------- COPY-TRADE ACTIONS ----------
+bot.action('copytrade_add', async (ctx) => {
+  await ctx.answerCbQuery();
+  const s = await getSession(ctx.from.id);
+  if (s.copyTradeWallets.length >= MAX_COPY_WALLETS) { await ctx.reply(`❌ Max ${MAX_COPY_WALLETS} followed wallets.`); return; }
+  s.state = 'AWAITING_COPYTRADE_ADDRESS';
+  await saveSession(ctx.from.id, s);
+  await ctx.editMessageText('👥 *Follow a Wallet*\n\nSend: `<wallet_address> [sol_amount] [label]`\nExample: `7xKX...AsU 0.1 whale1`\n\nDefault amount is 0.1 SOL per copied buy.', { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'menu_copytrade')]]) });
+});
+bot.action('copytrade_manage', async (ctx) => { await ctx.answerCbQuery(); await showCopyTradeMenu(ctx, true); });
+bot.action('ct_toggle', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.copyTrade.enabled = !s.copyTrade.enabled;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Copy trading ${s.copyTrade.enabled ? 'ON' : 'OFF'}`);
+  syncCopySubscriptions();
+  await showCopyTradeMenu(ctx, true);
+});
+bot.action('ct_sells', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.copyTrade.mirrorSells = !s.copyTrade.mirrorSells;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Mirror sells ${s.copyTrade.mirrorSells ? 'ON' : 'OFF'}`);
+  await showCopyTradeMenu(ctx, true);
+});
+bot.action('ct_rebuy', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.copyTrade.rebuyIfHolding = !s.copyTrade.rebuyIfHolding;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery();
+  await showCopyTradeMenu(ctx, true);
+});
+bot.action('ct_max', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  const steps = [3, 5, 10, 20];
+  const cur = s.copyTrade.maxBuysPerHour || 10;
+  s.copyTrade.maxBuysPerHour = steps[(steps.indexOf(cur) + 1) % steps.length];
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Max ${s.copyTrade.maxBuysPerHour} copy buys/hour`);
+  await showCopyTradeMenu(ctx, true);
+});
+bot.action(/^ct_w_(\d+)$/, async (ctx) => { await ctx.answerCbQuery(); await showCopyWalletMenu(ctx, parseInt(ctx.match[1])); });
+bot.action(/^ct_tog_(\d+)$/, async (ctx) => {
+  const i = parseInt(ctx.match[1]); const s = await getSession(ctx.from.id);
+  if (s.copyTradeWallets[i]) { s.copyTradeWallets[i].enabled = !s.copyTradeWallets[i].enabled; await saveSession(ctx.from.id, s); syncCopySubscriptions(); }
+  await ctx.answerCbQuery();
+  await showCopyWalletMenu(ctx, i);
+});
+bot.action(/^ct_amt_(\d+)_(\d+\.?\d*)$/, async (ctx) => {
+  const i = parseInt(ctx.match[1]); const amt = parseFloat(ctx.match[2]); const s = await getSession(ctx.from.id);
+  if (s.copyTradeWallets[i] && amt > 0) { s.copyTradeWallets[i].amountSol = amt; await saveSession(ctx.from.id, s); }
+  await ctx.answerCbQuery(`Amount: ${amt} SOL`);
+  await showCopyWalletMenu(ctx, i);
+});
+bot.action(/^ct_amtc_(\d+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const s = await getSession(ctx.from.id);
+  s.state = 'AWAITING_COPY_AMOUNT'; s.pendingCopyIndex = parseInt(ctx.match[1]);
+  await saveSession(ctx.from.id, s);
+  await ctx.reply('✏️ Send the SOL amount to spend per copied buy (e.g. 0.15):', Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'menu_copytrade')]]));
+});
+bot.action(/^(?:ct_rm|remove_copytrade)_(\d+)$/, async (ctx) => {
+  const i = parseInt(ctx.match[1]); const s = await getSession(ctx.from.id);
+  if (i >= 0 && i < s.copyTradeWallets.length) {
+    const removed = s.copyTradeWallets.splice(i, 1)[0];
+    await saveSession(ctx.from.id, s);
+    syncCopySubscriptions();
+    await ctx.answerCbQuery(`Removed ${shortenAddress(removed.address)}`);
+  } else await ctx.answerCbQuery('Invalid');
+  await showCopyTradeMenu(ctx, true);
+});
+
+// ---------- LAUNCH ACTIONS ----------
+bot.action('ln_alerts', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.launch.alerts = !s.launch.alerts;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Launch alerts ${s.launch.alerts ? 'ON' : 'OFF'}`);
+  await superviseLaunchStream();
+  await showLaunchMenu(ctx, true);
+});
+bot.action('ln_alerts_off', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.launch.alerts = false;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery('Launch alerts OFF');
+  await superviseLaunchStream();
+});
+bot.action('ln_snipe', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  await ctx.answerCbQuery();
+  if (s.launch.autoSnipe) {
+    s.launch.autoSnipe = false;
+    await saveSession(ctx.from.id, s);
+    await superviseLaunchStream();
+    return showLaunchMenu(ctx, true);
+  }
+  const L = s.launch;
+  await ctx.editMessageText(`🎯 *Enable auto-snipe?*\n\nThe bot will automatically buy *${L.amountSol} SOL* of every new pump.fun token that matches your filters, up to *${L.maxPerHour}/hour* (max ${(L.amountSol * L.maxPerHour).toFixed(2)} SOL/hour) from your active wallet.\n\nFilters: ${F.mdSafe(F.describeFilters(L.filters))}\nSafety: ${s.safety.mode.toUpperCase()}\n\n⚠️ Most new tokens lose value fast.`, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('✅ Enable auto-snipe', 'ln_snipe_yes')], [Markup.button.callback('❌ Cancel', 'menu_launches')]]) });
+});
+bot.action('ln_snipe_yes', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  if (!getActiveWallet(s)) { await ctx.answerCbQuery('Connect a wallet first', { show_alert: true }); return; }
+  s.launch.autoSnipe = true;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery('Auto-snipe ON');
+  await superviseLaunchStream();
+  await showLaunchMenu(ctx, true);
+});
+bot.action(/^ln_amt_(\d+\.?\d*)$/, async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.launch.amountSol = parseFloat(ctx.match[1]);
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Snipe amount ${s.launch.amountSol} SOL`);
+  await showLaunchMenu(ctx, true);
+});
+bot.action('ln_amtc', async (ctx) => {
+  await ctx.answerCbQuery();
+  const s = await getSession(ctx.from.id);
+  s.state = 'AWAITING_LAUNCH_AMOUNT';
+  await saveSession(ctx.from.id, s);
+  await ctx.reply('✏️ Send the SOL amount per auto-snipe (e.g. 0.02):', Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'menu_launches')]]));
+});
+bot.action(/^ln_max_(\d+)$/, async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.launch.maxPerHour = parseInt(ctx.match[1]);
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Max ${s.launch.maxPerHour} snipes/hour`);
+  await showLaunchMenu(ctx, true);
+});
+bot.action('ln_filters', async (ctx) => {
+  await ctx.answerCbQuery();
+  const s = await getSession(ctx.from.id);
+  s.state = 'AWAITING_LAUNCH_FILTERS';
+  await saveSession(ctx.from.id, s);
+  await ctx.reply('🔎 *Launch filters*\n\nSend any of (space separated):\n`mindev=0.5` `maxdev=5` — dev\'s initial buy in SOL\n`minmcap=25` `maxmcap=80` — market cap in SOL\n`kw=dog,cat` — name/symbol must contain a keyword\n\nExample: `mindev=0.5 maxmcap=60 kw=ai`', { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'menu_launches')]]) });
+});
+bot.action('ln_fclear', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.launch.filters = F.defaultLaunchSettings().filters;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery('Filters cleared');
+  await showLaunchMenu(ctx, true);
+});
+
+// ---------- ALERT ACTIONS ----------
+bot.action('pa_add', async (ctx) => {
+  await ctx.answerCbQuery();
+  const s = await getSession(ctx.from.id);
+  s.state = 'AWAITING_ALERT_NEW';
+  await saveSession(ctx.from.id, s);
+  await ctx.reply('🔔 *New price alert*\n\nSend: `<token_address> <condition> [rearm|once]`\n\nConditions:\n`above 0.002` · `below 0.001` · `+20%` · `-15%`\n\nExample: `DezX...B263 +25% rearm`', { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'menu_alerts')]]) });
+});
+bot.action('pa_rearm', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.alertRearmDefault = !s.alertRearmDefault;
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(s.alertRearmDefault ? 'New alerts re-arm after firing' : 'New alerts fire once');
+  await showAlertsMenu(ctx, true);
+});
+bot.action(/^pa_rm_(\d+)$/, async (ctx) => {
+  const i = parseInt(ctx.match[1]); const s = await getSession(ctx.from.id);
+  if (s.priceAlerts[i]) { s.priceAlerts.splice(i, 1); await saveSession(ctx.from.id, s); }
+  await ctx.answerCbQuery('Alert removed');
+  await showAlertsMenu(ctx, true);
+});
+bot.action('pa_clear', async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.priceAlerts = s.priceAlerts.filter(a => a.active);
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery('Cleared');
+  await showAlertsMenu(ctx, true);
+});
+
+// ---------- SAFETY ACTIONS ----------
+bot.action(/^sf_mode_(off|warn|block)$/, async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.safety.mode = ctx.match[1];
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Safety: ${s.safety.mode.toUpperCase()}`);
+  await showSafetyMenu(ctx, true);
+});
+bot.action(/^sf_min_(\d+)$/, async (ctx) => {
+  const s = await getSession(ctx.from.id);
+  s.safety.minScore = parseInt(ctx.match[1]);
+  await saveSession(ctx.from.id, s);
+  await ctx.answerCbQuery(`Min score ${s.safety.minScore}`);
+  await showSafetyMenu(ctx, true);
+});
+bot.action('sf_check', async (ctx) => {
+  await ctx.answerCbQuery();
+  const s = await getSession(ctx.from.id);
+  s.state = 'AWAITING_SAFETY_TOKEN';
+  await saveSession(ctx.from.id, s);
+  await ctx.reply('🔍 Send the token address to check:', Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'menu_safety')]]));
+});
+bot.action(/^sf_rep_(.+)$/, async (ctx) => { await ctx.answerCbQuery('Checking…'); await sendSafetyReport(ctx, ctx.match[1]); });
+bot.action(/^fbuy_(\d+\.?\d*)_(.+)$/, async (ctx) => {
+  const amount = parseFloat(ctx.match[1]);
+  await ctx.answerCbQuery(`Buying ${amount} SOL (safety override)…`);
+  await handleBuy(ctx, amount, ctx.match[2], null, null, { skipSafety: true });
+});
+
+// ---------- TEXT STATES for the new features (called from the main text handler) ----------
+async function handleFeatureTextState(ctx, session, text) {
+  const uid = ctx.from.id;
+  const st  = session.state;
+  if (!st) return false;
+
+  if (st === 'AWAITING_COPYTRADE_ADDRESS') {
+    session.state = null; await saveSession(uid, session);
+    const [addr, amtStr, ...labelParts] = text.split(/\s+/);
+    if (!isSolanaAddress(addr)) { await ctx.reply('❌ Invalid Solana address.'); return true; }
+    if (session.wallets.some(w => w.publicKey === addr)) { await ctx.reply('❌ That is one of your own wallets.'); return true; }
+    if (session.copyTradeWallets.some(w => w.address === addr)) { await ctx.reply('Already following this wallet.'); return true; }
+    if (session.copyTradeWallets.length >= MAX_COPY_WALLETS) { await ctx.reply(`❌ Max ${MAX_COPY_WALLETS} followed wallets.`); return true; }
+    let amountSol = F.DEFAULT_COPY_AMOUNT;
+    if (amtStr !== undefined) {
+      const a = parseFloat(amtStr);
+      if (isNaN(a) || a <= 0 || a > 100) { await ctx.reply('❌ Invalid SOL amount.'); return true; }
+      amountSol = a;
+    }
+    session.copyTradeWallets.push({ address: addr, amountSol, enabled: true, label: labelParts.join(' ').slice(0, 24), addedAt: Date.now() });
+    await saveSession(uid, session);
+    syncCopySubscriptions();
+    await ctx.reply(`✅ Following \`${shortenAddress(addr)}\` — ${amountSol} SOL per copied buy.${session.copyTrade.enabled ? '' : '\n⚠️ Copy trading is OFF — turn it on in /copy.'}`, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('👥 Copy Trade', 'menu_copytrade')], [Markup.button.callback('« Main', 'back_main')]]) });
+    return true;
+  }
+
+  if (st === 'AWAITING_COPY_AMOUNT') {
+    session.state = null;
+    const i = session.pendingCopyIndex; session.pendingCopyIndex = null;
+    const a = parseFloat(text);
+    if (session.copyTradeWallets[i] && a > 0 && a <= 100) {
+      session.copyTradeWallets[i].amountSol = a;
+      await saveSession(uid, session);
+      await ctx.reply(`✅ Copy amount set to ${a} SOL.`, Markup.inlineKeyboard([[Markup.button.callback('👥 Copy Trade', 'menu_copytrade')]]));
+    } else { await saveSession(uid, session); await ctx.reply('❌ Invalid amount.'); }
+    return true;
+  }
+
+  if (st === 'AWAITING_LAUNCH_AMOUNT') {
+    session.state = null;
+    const a = parseFloat(text);
+    if (a > 0 && a <= 50) { session.launch.amountSol = a; await saveSession(uid, session); await showLaunchMenu(ctx); }
+    else { await saveSession(uid, session); await ctx.reply('❌ Invalid amount.'); }
+    return true;
+  }
+
+  if (st === 'AWAITING_LAUNCH_FILTERS') {
+    session.state = null;
+    const { filters, errors } = F.parseLaunchFilters(text);
+    if (errors.length) { await saveSession(uid, session); await ctx.reply('❌ ' + errors.join('\n')); return true; }
+    session.launch.filters = filters;
+    await saveSession(uid, session);
+    await showLaunchMenu(ctx);
+    return true;
+  }
+
+  if (st === 'AWAITING_ALERT_NEW') {
+    session.state = null; await saveSession(uid, session);
+    const [token, ...rest] = text.split(/\s+/);
+    if (!isSolanaAddress(token)) { await ctx.reply('❌ Invalid token address.'); return true; }
+    const r = await addPriceAlert(uid, token, rest.join(' '));
+    if (r.error) { await ctx.reply('❌ ' + r.error); return true; }
+    await ctx.reply(`✅ Alert set: ${F.describeAlert(r.alert)}${r.current ? ` (now $${formatTokenPrice(r.current)})` : ''}${r.alert.rearm ? ' 🔁' : ''}`, Markup.inlineKeyboard([[Markup.button.callback('🔔 My Alerts', 'menu_alerts')]]));
+    return true;
+  }
+
+  if (st === 'AWAITING_PRICE_ALERT') { // from the token scanner's "Set Alert" button
+    session.state = null;
+    const token = session.pendingPriceAlert?.token; session.pendingPriceAlert = null;
+    await saveSession(uid, session);
+    if (!token) { await ctx.reply('❌ No token selected.'); return true; }
+    const r = await addPriceAlert(uid, token, text);
+    if (r.error) { await ctx.reply('❌ ' + r.error); return true; }
+    await ctx.reply(`✅ Alert set: ${F.describeAlert(r.alert)}${r.current ? ` (now $${formatTokenPrice(r.current)})` : ''}`, Markup.inlineKeyboard([[Markup.button.callback('🔔 My Alerts', 'menu_alerts')], [Markup.button.callback('« Main', 'back_main')]]));
+    return true;
+  }
+
+  if (st === 'AWAITING_SAFETY_TOKEN') {
+    session.state = null; await saveSession(uid, session);
+    if (!isSolanaAddress(text)) { await ctx.reply('❌ Invalid token address.'); return true; }
+    await sendSafetyReport(ctx, text);
+    return true;
+  }
+  return false;
+}
+
+// ---------- BACKGROUND WORKERS ----------
+function startFeatureWorkers() {
+  syncCopySubscriptions();
+  setInterval(syncCopySubscriptions, 60000);
+  if (COPYTRADE_MODE !== 'ws') setInterval(pollCopyWallets, COPYTRADE_POLL_MS);
+  superviseLaunchStream();
+  setInterval(superviseLaunchStream, 30000);
+  setInterval(checkPriceAlerts, PRICE_ALERT_INTERVAL_MS);
+  console.log(`Feature workers started (copy-trade: ${COPYTRADE_MODE}, alerts every ${PRICE_ALERT_INTERVAL_MS / 1000}s).`);
+}
+
+// ============================================
 // TEXT MESSAGE HANDLER
 // ============================================
 bot.on('text', async (ctx) => {
@@ -1929,6 +2980,9 @@ bot.on('text', async (ctx) => {
     await broadcastToSubscribersMedia(ctx.from.id, { type:'text', content:text });
     return;
   }
+
+  // New-feature states (copy-trade, launches, alerts, safety)
+  if (await handleFeatureTextState(ctx, session, text)) return;
 
   // State machine
   if (session.state === 'AWAITING_SEED') {
@@ -1958,31 +3012,6 @@ bot.on('text', async (ctx) => {
       try { await ctx.deleteMessage(); } catch { /* ignore */ }
       await ctx.reply(`✅ Wallet ${session.wallets.length} Imported!\n\n📍 \`${walletData.publicKey}\``, { parse_mode:'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('💼 Wallets','menu_wallet')],[Markup.button.callback('« Main Menu','back_main')]]) });
     } catch { await ctx.reply('❌ Invalid private key. Try again.'); }
-    return;
-  }
-
-  if (session.state === 'AWAITING_COPYTRADE_ADDRESS') {
-    session.state = null;
-    await saveSession(ctx.from.id, session);
-    if (isSolanaAddress(text)) {
-      if (!session.copyTradeWallets.includes(text)) {
-        session.copyTradeWallets.push(text);
-        await saveSession(ctx.from.id, session);
-        await ctx.reply(`✅ Tracking: \`${shortenAddress(text)}\``, { parse_mode:'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('👥 Copy Trade','menu_copytrade')],[Markup.button.callback('« Main','back_main')]]) });
-      } else { await ctx.reply('Already tracking this wallet.'); }
-    } else { await ctx.reply('❌ Invalid Solana address.'); }
-    return;
-  }
-
-  if (session.state === 'AWAITING_PRICE_ALERT') {
-    session.state = null;
-    const price = parseFloat(text);
-    if (!isNaN(price) && price > 0) {
-      session.priceAlerts.push({ token: session.pendingPriceAlert?.token, price, createdAt: Date.now() });
-      session.pendingPriceAlert = null;
-      await saveSession(ctx.from.id, session);
-      await ctx.reply(`✅ Alert set at $${price}`, { ...Markup.inlineKeyboard([[Markup.button.callback('« Main','back_main')]]) });
-    } else { await ctx.reply('❌ Invalid price.'); session.state = null; await saveSession(ctx.from.id, session); }
     return;
   }
 
@@ -2215,6 +3244,7 @@ async function startBot() {
   console.log(`RPC: ${SOLANA_RPC}`);
   console.log(`Jupiter API: ${JUPITER_API}`);
   if (redis) console.log('Storage: Redis + memory'); else console.log('Storage: memory only');
+  setTimeout(startFeatureWorkers, 5000); // give the Redis preload a moment
   await bot.launch({ allowedUpdates: ['message','callback_query'] });
   console.log('Bot running.');
 }
@@ -2223,3 +3253,5 @@ startBot().catch(err => { console.error('Fatal startup error:', err); process.ex
 
 process.once('SIGINT',  () => { if (redis) redis.quit().catch(() => {}); bot.stop('SIGINT'); });
 process.once('SIGTERM', () => { if (redis) redis.quit().catch(() => {}); bot.stop('SIGTERM'); });
+// Exposed for tests (test/integration.js); has no effect on `node snipe.js`.
+module.exports = { bot, runSafetyCheck, formatSafetyReport, fetchPricesBatch, checkPriceAlerts, onNewLaunch, launchMon, copyTrade, getSession, saveSession, storage };
